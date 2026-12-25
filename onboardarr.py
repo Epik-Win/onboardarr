@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 
 import discord
 from discord.ext import commands
+import member_file
 from invite_languages import (
     INVITE_LANGUAGE_LABELS,
     format_plex_invite_message,
@@ -434,14 +435,6 @@ def load_wizarr_users(api_base_url: str, api_key: str) -> Dict[str, Dict[str, ob
     return result
 
 
-def build_discord_to_plex_mapping(plex_to_discord: Dict[str, str]) -> Dict[str, str]:
-    return {
-        str(discord_user).strip().lower(): str(plex_user).strip()
-        for plex_user, discord_user in plex_to_discord.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
-
-
 def load_existing_mapping(env_path: Path) -> Dict[str, str]:
     if not env_path.exists():
         return {}
@@ -483,32 +476,27 @@ def update_env_file(env_path: Path, mapping: Dict[str, str]) -> None:
 
 
 def load_invite_targets(mapping_path: Path) -> Dict[str, str]:
-    if not mapping_path.exists():
-        return {}
-
-    try:
-        payload = json.loads(mapping_path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Could not parse {mapping_path}: {exc}") from exc
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"Expected a JSON object in {mapping_path}")
-
-    return {
-        str(plex_user).strip().lower(): str(discord_user).strip()
-        for plex_user, discord_user in payload.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
+    """The member file's list, {discord handle in lower case: plex username}. See member_file.py."""
+    return member_file.read(mapping_path)[0]
 
 
 def save_invite_targets(mapping_path: Path, discord_to_plex: Dict[str, str]) -> None:
-    mapping_path.parent.mkdir(parents=True, exist_ok=True)
-    plex_to_discord = {
-        str(plex_user).strip(): str(discord_user).strip()
-        for discord_user, plex_user in discord_to_plex.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
-    mapping_path.write_text(json.dumps(plex_to_discord, indent=2, sort_keys=True) + "\n")
+    """Replace the member list. Whatever else the file holds, such as members' emails, is kept."""
+    def replace(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        members.clear()
+        members.update(discord_to_plex)
+
+    member_file.update(mapping_path, replace)
+
+
+def add_member(mapping_path: Path, discord_username: str, plex_username: str, emails: Optional[List[str]] = None) -> None:
+    """Put one member into the member file, with their emails if any, leaving every other entry as it is."""
+    def add(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        members[discord_username.strip().lower()] = plex_username.strip()
+        if emails:
+            member_file.add_emails(extra, plex_username, emails)
+
+    member_file.update(mapping_path, add)
 
 
 def load_pending_wizarr_invites(path: Path) -> List[Dict[str, object]]:
@@ -582,8 +570,10 @@ def discover_new_users(plex_url: str, plex_token: str) -> Dict[str, str]:
 
 
 def merge_mappings(existing: Dict[str, str], invite_targets: Dict[str, str], discovered_users: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The mapping to keep, {discord handle: plex username}: the member file's entries, joined by the entries of
+    the environment file it does not have while Plex could be asked for its accounts."""
     if invite_targets:
-        merged = build_discord_to_plex_mapping({plex: discord_name for plex, discord_name in invite_targets.items()})
+        merged = dict(invite_targets)
         if discovered_users:
             merged.update({discord_name: plex_name for discord_name, plex_name in existing.items() if discord_name not in merged})
         return merged
@@ -601,14 +591,20 @@ def merge_mappings(existing: Dict[str, str], invite_targets: Dict[str, str], dis
 
 
 def sync_mapping(env_path: Path, mapping_path: Path, plex_url: str, plex_token: str, restart_service: Optional[str] = None) -> Dict[str, str]:
+    if not settle_member_file(mapping_path, Path(os.getenv("WIZARR_DB_FILE", "/data/database/database.db"))):
+        return {}
+
     existing = load_existing_mapping(env_path)
-    invite_targets = load_invite_targets(mapping_path)
     discovered = discover_new_users(plex_url, plex_token) if plex_url and plex_token else {}
-    merged = merge_mappings(existing, invite_targets, discovered)
+    merged: Dict[str, str] = {}
 
-    if merged:
-        save_invite_targets(mapping_path, merged)
+    def merge(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        merged.update(merge_mappings(existing, members, discovered))
+        if merged:
+            members.clear()
+            members.update(merged)
 
+    member_file.update(mapping_path, merge)
     update_env_file(env_path, merged)
 
     if restart_service:
@@ -955,6 +951,160 @@ def seerr_sweep_watchlist_sync() -> None:
         print(f"Seerr watchlist sweep enabled sync for {enabled} user(s)")
 
 
+def member_emails_enabled() -> bool:
+    """MEMBER_EMAILS=true: the member file also keeps each member's email addresses."""
+    return os.getenv("MEMBER_EMAILS", "false").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_invited_email(db_path: Path, invite_code: str) -> Optional[str]:
+    """The email of the account that used an invitation, as Wizarr recorded it."""
+    if not db_path.exists():
+        return None
+
+    connection = sqlite3.connect(str(db_path), timeout=10)
+    try:
+        row = connection.execute(
+            'SELECT u.email FROM invitation i '
+            'JOIN invitation_user iu ON iu.invite_id = i.id '
+            'JOIN "user" u ON u.id = iu.user_id '
+            'WHERE i.code = ? '
+            'LIMIT 1',
+            (invite_code,),
+        ).fetchone()
+    except Exception:
+        return None
+    finally:
+        connection.close()
+    return str(row[0]).strip() if row and row[0] else None
+
+
+def _one_email_per_name(pairs: List[tuple]) -> Dict[str, str]:
+    """{username in lower case: email}, without the usernames that come with more than one address: such a
+    name does not say whose address it is."""
+    seen: Dict[str, set] = {}
+    for name, email in pairs:
+        if name and email:
+            seen.setdefault(str(name).strip().lower(), set()).add(str(email).strip().lower())
+    return {name: next(iter(found)) for name, found in seen.items() if len(found) == 1}
+
+
+def wizarr_accounts(db_path: Path) -> List[tuple]:
+    """(username, email) of the accounts Wizarr holds for the media server in use. Where Wizarr keeps accounts
+    per server, the server must be known: without it nothing is returned and the reason is raised."""
+    if not db_path.exists():
+        return []
+
+    connection = sqlite3.connect(str(db_path), timeout=10)
+    try:
+        columns = {row[1] for row in connection.execute('PRAGMA table_info("user")')}
+        if "server_id" not in columns:
+            return connection.execute('SELECT username, email FROM "user"').fetchall()
+    finally:
+        connection.close()
+
+    server_id = resolve_wizarr_server_id(db_path, os.getenv("WIZARR_SERVER_ID"))
+    connection = sqlite3.connect(str(db_path), timeout=10)
+    try:
+        return connection.execute('SELECT username, email FROM "user" WHERE server_id = ?', (server_id,)).fetchall()
+    finally:
+        connection.close()
+
+
+def wizarr_emails(db_path: Path) -> Dict[str, str]:
+    """{username in lower case: email} of the accounts Wizarr holds for the media server in use."""
+    return _one_email_per_name(wizarr_accounts(db_path))
+
+
+def known_plex_usernames(db_path: Path) -> List[str]:
+    """Plex usernames the media server's tools know: Wizarr's accounts and Seerr's users. A source that cannot be
+    asked adds none."""
+    names: List[str] = []
+    try:
+        names += [str(name) for name, _ in wizarr_accounts(db_path) if name]
+    except Exception as exc:
+        print(f"Member file check: Wizarr could not be asked: {exc}")
+    try:
+        config = _seerr_config()
+        if config:
+            listing = fetch_json(f"{config[0]}/api/v1/user?take=200", config[1], timeout=30)
+            users = listing.get("results", []) if isinstance(listing, dict) else []
+            names += [str(user.get("plexUsername")) for user in users if isinstance(user, dict) and user.get("plexUsername")]
+    except Exception as exc:
+        print(f"Member file check: Seerr could not be asked: {exc}")
+    return names
+
+
+def settle_member_file(mapping_path: Path, db_path: Path) -> bool:
+    """Whether the member file may be used: it says it is kept as {discord handle: plex username}, or has no
+    members yet. A file that does not say so is stamped here when the Plex usernames the server knows are found
+    among its values and not among its keys. In every other case nothing is changed and the reason is printed."""
+    members, extra = member_file.read(mapping_path)
+    if not members or member_file.confirmed(extra):
+        return True
+
+    looks = member_file.looks_like(members, known_plex_usernames(db_path))
+    if looks == member_file.FORMAT:
+        member_file.confirm(mapping_path, looks)
+        print(f"Member file {mapping_path} confirmed as discord handle to plex username")
+        return True
+
+    found = (
+        "holds Plex usernames as its keys" if looks == member_file.OTHER_WAY_ROUND
+        else "does not show which of its names are Plex usernames"
+    )
+    print(
+        f"The member file {mapping_path} {found}, so it is left alone. Say how it is kept, once: "
+        f"python onboardarr.py --env-file <your file> --confirm-member-file "
+        f"{member_file.FORMAT}|{member_file.OTHER_WAY_ROUND}"
+    )
+    return False
+
+
+def seerr_emails() -> Dict[str, str]:
+    """{plex username in lower case: email} of Seerr's users; empty when Seerr is not configured."""
+    config = _seerr_config()
+    if not config:
+        return {}
+    base_url, headers = config
+    listing = fetch_json(f"{base_url}/api/v1/user?take=200", headers, timeout=30)
+    users = listing.get("results", []) if isinstance(listing, dict) else []
+    return _one_email_per_name([
+        (user.get("plexUsername"), user.get("email")) for user in users if isinstance(user, dict)
+    ])
+
+
+def record_member_emails(mapping_path: Path, found: Dict[str, List[str]]) -> List[str]:
+    """Add emails to members in the member file, keeping the ones already there. Returns the Plex usernames
+    that gained one."""
+    gained: List[str] = []
+
+    def add(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        gained.extend(plex for plex, emails in found.items() if member_file.add_emails(extra, plex, emails))
+
+    member_file.update(mapping_path, add)
+    return gained
+
+
+def fill_missing_member_emails(mapping_path: Path, db_path: Path) -> List[str]:
+    """Find an email for every member the file holds none for: Wizarr's accounts first, then Seerr's users,
+    matched by Plex username. Returns the Plex usernames that gained one."""
+    members, extra = member_file.read(mapping_path)
+    missing = [plex for plex in members.values() if not member_file.emails_of(extra, plex)]
+    if not missing or not settle_member_file(mapping_path, db_path):
+        return []
+
+    known: Dict[str, str] = {}
+    for name, source in (("Wizarr", lambda: wizarr_emails(db_path)), ("Seerr", seerr_emails)):
+        try:
+            for username, email in source().items():
+                known.setdefault(username, email)
+        except Exception as exc:
+            print(f"Member emails: {name} could not be asked: {exc}")
+
+    found = {plex: [known[plex.lower()]] for plex in missing if plex.lower() in known}
+    return record_member_emails(mapping_path, found) if found else []
+
+
 async def _attempt_plex_promotion(self_or_client, user: Optional[discord.User], plex_username: str) -> bool:
     """Async helper to attempt Plex Home invite/promotion.
 
@@ -1154,10 +1304,10 @@ class OnBoardarrClient(commands.Bot):
         bug_channel_reference = self._resolve_bug_channel_reference(self.guilds[0] if self.guilds else None)
 
         try:
-            mapping = load_existing_mapping(self._music_server_env_path)
             if discord_username and plex_username:
-                mapping[discord_username.lower()] = plex_username
-                save_invite_targets(self._wizarr_mapping_path, mapping)
+                email = resolve_invited_email(self._wizarr_db_file, invite_code) if member_emails_enabled() else None
+                settle_member_file(self._wizarr_mapping_path, self._wizarr_db_file)
+                add_member(self._wizarr_mapping_path, discord_username, plex_username, [email] if email else None)
                 sync_mapping(
                     self._music_server_env_path,
                     self._wizarr_mapping_path,
@@ -1960,6 +2110,17 @@ async def periodic_sync(interval_seconds: int, env_path: Path, mapping_path: Pat
         await asyncio.sleep(interval_seconds)
 
 
+async def periodic_member_emails(interval_seconds: int, mapping_path: Path, db_path: Path) -> None:
+    while True:
+        try:
+            gained = await asyncio.to_thread(fill_missing_member_emails, mapping_path, db_path)
+            if gained:
+                print(f"Member emails recorded for: {', '.join(gained)}")
+        except Exception as exc:
+            print(f"Member email lookup failed: {exc}")
+        await asyncio.sleep(interval_seconds)
+
+
 async def periodic_seerr_watchlist_sweep(interval_seconds: int) -> None:
     while True:
         try:
@@ -2006,6 +2167,12 @@ async def run_bot() -> None:
     ))
     asyncio.create_task(client._periodic_pending_invite_processing(int(os.getenv("PENDING_INVITE_POLL_SECONDS", "10"))))
     asyncio.create_task(periodic_seerr_watchlist_sweep(int(os.getenv("SEERR_WATCHLIST_SWEEP_SECONDS", "300"))))
+    if member_emails_enabled():
+        asyncio.create_task(periodic_member_emails(
+            int(os.getenv("MEMBER_EMAILS_SECONDS", "600")),
+            Path(os.getenv("WIZARR_MAPPING_FILE", str(DEFAULT_MAPPING_FILE))),
+            Path(os.getenv("WIZARR_DB_FILE", "/data/database/database.db")),
+        ))
 
     try:
         await client.start(os.environ["DISCORD_BOT_TOKEN"])
@@ -2036,6 +2203,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="OnBoardarr: sync Invite targets and run the onboarding Discord bot")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
     parser.add_argument("--dry-run", action="store_true", help="Run one sync and exit")
+    parser.add_argument("--confirm-member-file", choices=[member_file.FORMAT, member_file.OTHER_WAY_ROUND],
+                        help="Say once how the member file is kept now; one with Plex usernames as its keys "
+                             "is turned around. Then exit")
     return parser
 
 
@@ -2067,6 +2237,11 @@ def main() -> None:
     mapping_path = Path(os.getenv("WIZARR_MAPPING_FILE", str(DEFAULT_MAPPING_FILE)))
     plex_url = os.getenv("PLEX_URL", DEFAULT_PLEX_URL)
     plex_token = os.getenv("PLEX_TOKEN", DEFAULT_PLEX_TOKEN)
+
+    if args.confirm_member_file:
+        count = member_file.confirm(mapping_path, args.confirm_member_file)
+        print(f"{mapping_path}: {count} members, kept as discord handle to plex username")
+        return
 
     if args.dry_run:
         mapping = sync_mapping(env_path, mapping_path, plex_url, plex_token, restart_service=None)

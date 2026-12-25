@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
+
+import member_file
 
 DEFAULT_ENV_FILE = Path(os.getenv("MUSIC_SERVER_ENV_FILE", "/opt/music_server.env"))
 DEFAULT_MAPPING_FILE = Path(
@@ -34,15 +36,6 @@ def fetch_json(url: str, headers: Dict[str, str], timeout: int = 15) -> object:
             return json.loads(raw.decode("utf-8"))
     except (HTTPError, URLError, ValueError) as exc:
         raise RuntimeError(f"Failed to fetch JSON from {url}: {exc}") from exc
-
-
-def build_discord_to_plex_mapping(plex_to_discord: Dict[str, str]) -> Dict[str, str]:
-    """Invert a mapping of plex username -> discord username."""
-    return {
-        str(discord_user).strip().lower(): str(plex_user).strip()
-        for plex_user, discord_user in plex_to_discord.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
 
 
 def load_existing_mapping(env_path: Path) -> Dict[str, str]:
@@ -86,22 +79,8 @@ def update_env_file(env_path: Path, mapping: Dict[str, str]) -> None:
 
 
 def load_invite_targets(mapping_path: Path) -> Dict[str, str]:
-    if not mapping_path.exists():
-        return {}
-
-    try:
-        payload = json.loads(mapping_path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Could not parse {mapping_path}: {exc}") from exc
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"Expected a JSON object in {mapping_path}")
-
-    return {
-        str(plex_user).strip().lower(): str(discord_user).strip()
-        for plex_user, discord_user in payload.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
+    """The member file's list, {discord handle in lower case: plex username}. See member_file.py."""
+    return member_file.read(mapping_path)[0]
 
 
 def discover_new_users(plex_url: str, plex_token: str) -> Dict[str, str]:
@@ -127,18 +106,19 @@ def discover_new_users(plex_url: str, plex_token: str) -> Dict[str, str]:
 
 
 def save_invite_targets(mapping_path: Path, discord_to_plex: Dict[str, str]) -> None:
-    mapping_path.parent.mkdir(parents=True, exist_ok=True)
-    plex_to_discord = {
-        str(plex_user).strip(): str(discord_user).strip()
-        for discord_user, plex_user in discord_to_plex.items()
-        if str(plex_user).strip() and str(discord_user).strip()
-    }
-    mapping_path.write_text(json.dumps(plex_to_discord, indent=2, sort_keys=True) + "\n")
+    """Replace the member list. Whatever else the file holds, such as members' emails, is kept."""
+    def replace(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        members.clear()
+        members.update(discord_to_plex)
+
+    member_file.update(mapping_path, replace)
 
 
 def merge_mappings(existing: Dict[str, str], invite_targets: Dict[str, str], discovered_users: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The mapping to keep, {discord handle: plex username}: the member file's entries, joined by the entries of
+    the environment file it does not have while Plex could be asked for its accounts."""
     if invite_targets:
-        merged = build_discord_to_plex_mapping({plex: discord for plex, discord in invite_targets.items()})
+        merged = dict(invite_targets)
         if discovered_users:
             merged.update({discord_name: plex_name for discord_name, plex_name in existing.items() if discord_name not in merged})
         return merged
@@ -148,13 +128,16 @@ def merge_mappings(existing: Dict[str, str], invite_targets: Dict[str, str], dis
 
 def sync_mapping(env_path: Path, mapping_path: Path, plex_url: str, plex_token: str, restart_service: Optional[str] = None) -> Dict[str, str]:
     existing = load_existing_mapping(env_path)
-    invite_targets = load_invite_targets(mapping_path)
     discovered = discover_new_users(plex_url, plex_token) if plex_url and plex_token else {}
-    merged = merge_mappings(existing, invite_targets, discovered)
+    merged: Dict[str, str] = {}
 
-    if merged:
-        save_invite_targets(mapping_path, merged)
+    def merge(members: Dict[str, str], extra: Dict[str, Any]) -> None:
+        merged.update(merge_mappings(existing, members, discovered))
+        if merged:
+            members.clear()
+            members.update(merged)
 
+    member_file.update(mapping_path, merge)
     update_env_file(env_path, merged)
 
     if restart_service:

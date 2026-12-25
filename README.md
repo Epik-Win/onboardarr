@@ -91,6 +91,61 @@ is read each time, so an edit applies to the next member without a restart;
 `/reset-welcome` sends the current version to everyone. Without a file, members
 get a one-line greeting.
 
+## Member file
+
+`WIZARR_MAPPING_FILE` is the list of members: a JSON object that pairs each
+Discord handle with a Plex username. Onboardarr adds a member when their
+invitation is used, and other tools can read the same file.
+
+```json
+{"discordhandle": "PlexUsername"}
+```
+
+Two names side by side do not say which one is the Discord handle, so the file
+carries that itself, in one more entry under the empty key:
+
+```json
+{"": {"format": "discord-to-plex"}, "discordhandle": "PlexUsername"}
+```
+
+A new file gets it by itself. A file from before is stamped when the Plex
+usernames that Wizarr and Seerr know are found among its values only. In every
+other case Onboardarr says so in its log and leaves the file, the mapping and
+the emails alone until you say how the file is kept, once; one with Plex
+usernames as its keys is turned around:
+
+```sh
+python onboardarr.py --env-file .env --confirm-member-file discord-to-plex
+python onboardarr.py --env-file .env --confirm-member-file plex-to-discord
+```
+
+A tool that reads the file as a plain member list skips the entry with the
+empty key.
+
+With `MEMBER_EMAILS=true` the file also keeps each member's email addresses,
+in the same entry:
+
+```json
+{
+  "": {
+    "format": "discord-to-plex",
+    "emails": {"PlexUsername": ["person@example.com", "second@example.com"]}
+  },
+  "discordhandle": "PlexUsername"
+}
+```
+
+A new member's address is the one of the account that used the invitation.
+For members without one, Onboardarr asks Wizarr and Seerr every
+`MEMBER_EMAILS_SECONDS` (default 600), matching by Plex username; a username
+that comes with more than one address is left alone. Look the list over before
+you rely on it. A person can have several addresses, the ones you add yourself
+are kept, and none is ever removed for you. A file with addresses in it is
+readable by its owner and group only, so a tool that reads it under another
+account needs that group. This is
+meant for keeping an access list in step with the members, for example the
+people let through a sign-in page in front of a request site.
+
 ## Telegram admin bot
 
 Telegram support is optional. Configure a bot token and numeric
@@ -137,6 +192,8 @@ if you need to preserve their current contents.
 - `WELCOME_MESSAGE_FILE` for your own welcome messages (default:
   `/config/welcome.md`; see [Welcome messages](#welcome-messages)).
 - `SEERR_URL` for the Seerr API.
+- `MEMBER_EMAILS` and `MEMBER_EMAILS_SECONDS` to keep members' email
+  addresses in the member file (see [Member file](#member-file)).
 - `MUSIC_SERVER_ENV_FILE` and `MUSIC_SERVER_COMPOSE_FILE` when using the
   optional MusicAI integration.
 
